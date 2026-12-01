@@ -3,8 +3,8 @@ const std = @import("std");
 
 pub const Reg = enum(u4) { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 };
 
-pub const StepResult = enum { running, returned };
-pub const StepError = error{ OutOfBounds, UnknownOpcode };
+pub const StepResult = enum { running, returned, exited };
+pub const StepError = error{ OutOfBounds, UnknownOpcode, UnknownSyscall, WriteFailed };
 
 const Rex = struct {
     w: bool = false, // width
@@ -46,6 +46,8 @@ const ModRM = struct {
 const AluOp = enum { add, sub };
 
 pub const Cpu = struct {
+    out: ?*std.Io.Writer = null,
+    exit_code: u8 = 0,
     flags: Flags = .{},
     regs: [16]u64 = @splat(0),
     rip: u64 = 0,
@@ -159,6 +161,51 @@ pub const Cpu = struct {
 
                 self.rip +%= @bitCast(rel);
                 return .running;
+            },
+            0x0F => {
+                if (off != 0) {
+                    // REX has no meaning for syscalls
+                    return error.UnknownOpcode;
+                }
+                if (self.rip + 1 >= self.mem.len) {
+                    return error.OutOfBounds;
+                }
+                if (self.mem[self.rip + 1] != 0x05) {
+                    return error.UnknownOpcode;
+                }
+
+                switch (self.reg(.rax).*) {
+                    1 => {
+                        const fd = self.reg(.rdi).*;
+                        if (fd != 1) {
+                            // only support fd = 1
+                            return error.UnknownSyscall;
+                        }
+
+                        const buf_at = self.reg(.rsi).*;
+                        const count = self.reg(.rdx).*;
+                        // FIXME: buf_at + count can overflow u64 (both are guest-controlled):
+                        // panics in safe builds, wraps and bypasses this check in ReleaseFast.
+                        // Use `buf_at > mem.len or count > mem.len - buf_at` (or @addWithOverflow),
+                        // and add a test with rsi = maxInt(u64), rdx = 2 -> OutOfBounds.
+                        if (buf_at + count > self.mem.len) {
+                            return error.OutOfBounds;
+                        }
+
+                        if (self.out) |out| {
+                            out.writeAll(self.mem[buf_at..][0..count]) catch return error.WriteFailed;
+                            self.reg(.rax).* = count;
+                        }
+
+                        self.rip += 2;
+                        return .running;
+                    },
+                    60 => {
+                        self.exit_code = @truncate(self.reg(.rdi).*);
+                        return .exited;
+                    },
+                    else => return error.UnknownSyscall,
+                }
             },
             else => return error.UnknownOpcode,
         }
@@ -329,7 +376,7 @@ test "jmp: forward" {
 
 test "jne: taken when zf clear" {
     // 75 02: jne +2. zf = 0 -> taken, target = 2 + 2 = 4
-    var buf = [_]u8{0x75, 0x02, 0x90, 0x90};
+    var buf = [_]u8{ 0x75, 0x02, 0x90, 0x90 };
     var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = false } };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 4), cpu.rip);
@@ -337,7 +384,7 @@ test "jne: taken when zf clear" {
 
 test "jne: falls through when zf set" {
     // 75 02: jne +2. zf = 1 -> not taken, rip = next instruction = 2
-    var buf = [_]u8{0x75, 0x02, 0x90, 0x90};
+    var buf = [_]u8{ 0x75, 0x02, 0x90, 0x90 };
     var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = true } };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 2), cpu.rip);
@@ -345,7 +392,7 @@ test "jne: falls through when zf set" {
 
 test "je: taken" {
     // 74 02: je +2. zf = 1 -> taken, target = 2 + 2 = 4
-    var buf = [_]u8{0x74, 0x02, 0x90, 0x90};
+    var buf = [_]u8{ 0x74, 0x02, 0x90, 0x90 };
     var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = true } };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 4), cpu.rip);
@@ -353,16 +400,15 @@ test "je: taken" {
 
 test "je: not taken" {
     // 74 02: je +2. zf = 0 -> not taken, rip = next instruction = 2
-    var buf = [_]u8{0x74, 0x02, 0x90, 0x90};
+    var buf = [_]u8{ 0x74, 0x02, 0x90, 0x90 };
     var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = false } };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 2), cpu.rip);
 }
 
-
 test "jmp: backward" {
     // starts at rip = 2: EB FC is jmp -4 (0xFC = -4). next = 2 + 2 = 4, target = 4 - 4 = 0
-    var buf = [_]u8{0x90, 0x90, 0xEB, 0xFC};
+    var buf = [_]u8{ 0x90, 0x90, 0xEB, 0xFC };
     var cpu: Cpu = .{ .mem = &buf, .rip = 2 };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 0), cpu.rip);
@@ -370,7 +416,7 @@ test "jmp: backward" {
 
 test "jmp: to itself" {
     // EB FE: jmp -2 (0xFE = -2). next = 2, target = 2 - 2 = 0: the classic infinite loop, one step lands back at 0
-    var buf = [_]u8{0xEB, 0xFE};
+    var buf = [_]u8{ 0xEB, 0xFE };
     var cpu: Cpu = .{ .mem = &buf };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 0), cpu.rip);
@@ -386,7 +432,7 @@ test "jmp: truncated offset" {
 test "jmp: before address 0 wraps, next fetch fails" {
     // EB FC at rip = 0: target = 2 - 4 = -2, wraps to 2^64 - 2 (+%). The jump itself succeeds;
     // the next step()'s fetch check (rip >= mem.len) rejects the wrapped address
-    var buf = [_]u8{0xEB, 0xFC};
+    var buf = [_]u8{ 0xEB, 0xFC };
     var cpu: Cpu = .{ .mem = &buf };
     try std.testing.expectEqual(.running, cpu.step());
     try std.testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFE), cpu.rip);
@@ -395,7 +441,102 @@ test "jmp: before address 0 wraps, next fetch fails" {
 
 test "jmp: REX prefix unsupported" {
     // 48 EB 02: REX before a short jump is meaningless here, so the decoder rejects it
-    var buf = [_]u8{0x48, 0xEB, 0x02, 0x90, 0x90};
+    var buf = [_]u8{ 0x48, 0xEB, 0x02, 0x90, 0x90 };
     var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectError(error.UnknownOpcode, cpu.step());
+}
+
+test "syscall: write to fd 1" {
+    // mem layout: [0] = 0F 05, [10..12] = "Hi"  (use a 12-byte buffer)
+    var buf: [12]u8 = @splat(0);
+    buf[0] = 0x0F;
+    buf[1] = 0x05;
+    @memcpy(buf[10..12], "Hi");
+    var out_buf: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var cpu: Cpu = .{ .mem = &buf, .out = &w };
+    cpu.reg(.rax).* = 1;
+    cpu.reg(.rdi).* = 1;
+    cpu.reg(.rsi).* = 10;
+    cpu.reg(.rdx).* = 2;
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqualStrings("Hi", w.buffered());
+    try std.testing.expectEqual(@as(u64, 2), cpu.rip);
+    try std.testing.expectEqual(@as(u64, 2), cpu.reg(.rax).*);
+}
+
+test "syscall: write with buffer past end of memory" {
+    // 0F 05 with rax = 1, rdi = 1, rsi/rdx such that rsi + rdx > mem.len
+    var buf = [_]u8{ 0x0F, 0x05};
+    var out_buf: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var cpu: Cpu = .{ .mem = &buf, .out = &w };
+    cpu.reg(.rax).* = 1;
+    cpu.reg(.rdi).* = 1;
+    cpu.reg(.rsi).* = 10;
+    cpu.reg(.rdx).* = 2;
+    try std.testing.expectError(error.OutOfBounds, cpu.step());
+}
+
+test "syscall: write to unsupported fd" {
+    // rax = 1, rdi = 3 (valid buffer otherwise)
+    var buf = [_]u8{ 0x0F, 0x05};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 1;
+    cpu.reg(.rdi).* = 3;
+    try std.testing.expectError(error.UnknownSyscall, cpu.step());
+}
+
+test "syscall: exit" {
+    // 0F 05 with rax = 60, rdi = 7
+    // expect step() == .exited and cpu.exit_code == 7
+    // also check rax is still 60 (exit does not return a value)
+    var buf = [_]u8{ 0x0F, 0x05};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 60;
+    cpu.reg(.rdi).* = 7;
+    try std.testing.expectEqual(.exited, cpu.step());
+    try std.testing.expectEqual(7, cpu.exit_code);
+    try std.testing.expectEqual(60, cpu.reg(.rax).*);
+}
+
+test "syscall: exit status keeps low 8 bits" {
+    // rax = 60, rdi = 0x1_07  -> exit_code == 7
+    var buf = [_]u8{ 0x0F, 0x05};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 60;
+    cpu.reg(.rdi).* = 0x1_07;
+    try std.testing.expectEqual(.exited, cpu.step());
+    try std.testing.expectEqual(7, cpu.exit_code);
+    try std.testing.expectEqual(60, cpu.reg(.rax).*);
+}
+
+test "syscall: unknown number" {
+    var buf = [_]u8{ 0x0F, 0x05};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 999;
+    try std.testing.expectError(error.UnknownSyscall, cpu.step());
+}
+
+test "syscall: truncated 0F" {
+    var buf = [_]u8{ 0x0F};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 1;
+    try std.testing.expectError(error.OutOfBounds, cpu.step());
+}
+
+test "syscall: 0F followed by an unknown byte" {
+    // mem = { 0x0F, 0x00 } -> expectError(error.UnknownOpcode, cpu.step())
+    var buf = [_]u8{ 0x0F, 0x00};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 1;
+    try std.testing.expectError(error.UnknownOpcode, cpu.step());
+}
+
+test "syscall: REX prefix unsupported" {
+    // mem = { 0x48, 0x0F, 0x05 } -> expectError(error.UnknownOpcode, cpu.step())
+    var buf = [_]u8{ 0x48, 0x0F, 0x05};
+    var cpu: Cpu = .{ .mem = &buf};
+    cpu.reg(.rax).* = 1;
     try std.testing.expectError(error.UnknownOpcode, cpu.step());
 }

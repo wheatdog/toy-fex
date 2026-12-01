@@ -22,6 +22,20 @@ pub const Cpu = struct {
         const opcode = self.mem[self.rip];
         switch (opcode) {
             0xC3 => return .returned,
+            0x48 => {
+                if (self.rip + 10 > self.mem.len) {
+                    return error.OutOfBounds;
+                }
+                const op2 = self.mem[self.rip + 1];
+                if (op2 < 0xB8 or op2 > 0xBF) {
+                    return error.UnknownOpcode;
+                }
+                //    (`[0..8]` turns the slice into *[8]u8, which readInt needs)
+                const imm = std.mem.readInt(u64, self.mem[self.rip + 2 ..][0..8], .little);
+                self.reg(@fromBackingInt(@intCast(op2 - 0xB8))).* = imm;
+                self.rip += 10;
+                return .running;
+            },
             else => return error.UnknownOpcode,
         }
     }
@@ -50,4 +64,19 @@ test "unknown opcode" {
     var buf = [_]u8{0xFF};
     var cpu: Cpu = .{ .mem = &buf };
     try std.testing.expectEqual(error.UnknownOpcode, cpu.step());
+}
+
+test "mov set reg and advance rip" {
+    var buf = [_]u8{ 0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u64, 10), cpu.rip);
+}
+
+test "mov: byte order" {
+    var buf = [_]u8{ 0x48, 0xBF, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), cpu.regs[7]);
 }

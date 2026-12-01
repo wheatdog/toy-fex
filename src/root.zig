@@ -138,6 +138,28 @@ pub const Cpu = struct {
                 self.rip += off + 2;
                 return .running;
             },
+            0xEB, 0x74, 0x75 => {
+                if (off != 0) {
+                    // REX has no meaning for short jumps
+                    return error.UnknownOpcode;
+                }
+                const rel8_at = self.rip + 1;
+                if (rel8_at >= self.mem.len) {
+                    return error.OutOfBounds;
+                }
+                const rel8: i8 = @bitCast(self.mem[rel8_at]);
+                var rel: i64 = 2;
+                if (opcode == 0xEB) {
+                    rel += rel8;
+                } else if (opcode == 0x74 and self.flags.zf) {
+                    rel += rel8;
+                } else if (opcode == 0x75 and !self.flags.zf) {
+                    rel += rel8;
+                }
+
+                self.rip +%= @bitCast(rel);
+                return .running;
+            },
             else => return error.UnknownOpcode,
         }
     }
@@ -295,4 +317,85 @@ test "add: out of bound" {
     var buf = [_]u8{ 0x48, 0x01 };
     var cpu: Cpu = .{ .mem = &buf };
     try std.testing.expectError(error.OutOfBounds, cpu.step());
+}
+
+test "jmp: forward" {
+    // EB 02: jmp +2. next = 0 + 2, target = 2 + 2 = 4 (the two 0x90 are skipped)
+    var buf = [_]u8{ 0xEB, 0x02, 0x90, 0x90 };
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 4), cpu.rip);
+}
+
+test "jne: taken when zf clear" {
+    // 75 02: jne +2. zf = 0 -> taken, target = 2 + 2 = 4
+    var buf = [_]u8{0x75, 0x02, 0x90, 0x90};
+    var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = false } };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 4), cpu.rip);
+}
+
+test "jne: falls through when zf set" {
+    // 75 02: jne +2. zf = 1 -> not taken, rip = next instruction = 2
+    var buf = [_]u8{0x75, 0x02, 0x90, 0x90};
+    var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = true } };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 2), cpu.rip);
+}
+
+test "je: taken" {
+    // 74 02: je +2. zf = 1 -> taken, target = 2 + 2 = 4
+    var buf = [_]u8{0x74, 0x02, 0x90, 0x90};
+    var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = true } };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 4), cpu.rip);
+}
+
+test "je: not taken" {
+    // 74 02: je +2. zf = 0 -> not taken, rip = next instruction = 2
+    var buf = [_]u8{0x74, 0x02, 0x90, 0x90};
+    var cpu: Cpu = .{ .mem = &buf, .flags = Flags{ .zf = false } };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 2), cpu.rip);
+}
+
+
+test "jmp: backward" {
+    // starts at rip = 2: EB FC is jmp -4 (0xFC = -4). next = 2 + 2 = 4, target = 4 - 4 = 0
+    var buf = [_]u8{0x90, 0x90, 0xEB, 0xFC};
+    var cpu: Cpu = .{ .mem = &buf, .rip = 2 };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 0), cpu.rip);
+}
+
+test "jmp: to itself" {
+    // EB FE: jmp -2 (0xFE = -2). next = 2, target = 2 - 2 = 0: the classic infinite loop, one step lands back at 0
+    var buf = [_]u8{0xEB, 0xFE};
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 0), cpu.rip);
+}
+
+test "jmp: truncated offset" {
+    // opcode only, no rel8 byte: the offset read is out of bounds
+    var buf = [_]u8{0xEB};
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectError(error.OutOfBounds, cpu.step());
+}
+
+test "jmp: before address 0 wraps, next fetch fails" {
+    // EB FC at rip = 0: target = 2 - 4 = -2, wraps to 2^64 - 2 (+%). The jump itself succeeds;
+    // the next step()'s fetch check (rip >= mem.len) rejects the wrapped address
+    var buf = [_]u8{0xEB, 0xFC};
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectEqual(.running, cpu.step());
+    try std.testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFE), cpu.rip);
+    try std.testing.expectError(error.OutOfBounds, cpu.step());
+}
+
+test "jmp: REX prefix unsupported" {
+    // 48 EB 02: REX before a short jump is meaningless here, so the decoder rejects it
+    var buf = [_]u8{0x48, 0xEB, 0x02, 0x90, 0x90};
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectError(error.UnknownOpcode, cpu.step());
 }

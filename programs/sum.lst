@@ -1,0 +1,24 @@
+# sum: exit(1 + 2 + ... + 10) = exit(55)
+# Load at address 0. 30 bytes. No data section.
+# addr  bytes                             asm
+0:      B9 0A 00 00 00                    mov ecx, 10         ; counter
+5:      BA 01 00 00 00                    mov edx, 1          ; decrement step (sub has no imm form yet)
+10:     BF 00 00 00 00                    mov edi, 0          ; running sum, passed to exit
+15:     48 01 CF                          add rdi, rcx        ; loop: ModRM CF = reg rcx, rm rdi
+18:     48 29 D1                          sub rcx, rdx        ; ModRM D1 = reg rdx, rm rcx; sets ZF at 0
+21:     75 F8                             jne 15              ; next = 23, rel = -8 -> 15
+23:     B8 3C 00 00 00                    mov eax, 60         ; exit
+28:     0F 05                             syscall
+
+# Zig (30 bytes):
+# [_]u8{
+#     0xB9, 0x0A, 0x00, 0x00, 0x00,
+#     0xBA, 0x01, 0x00, 0x00, 0x00,
+#     0xBF, 0x00, 0x00, 0x00, 0x00,
+#     0x48, 0x01, 0xCF,
+#     0x48, 0x29, 0xD1,
+#     0x75, 0xF8,
+#     0xB8, 0x3C, 0x00, 0x00, 0x00,
+#     0x0F, 0x05,
+# }
+# Expected: result .exited, exit_code == 55

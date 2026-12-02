@@ -4,7 +4,7 @@ const std = @import("std");
 pub const Reg = enum(u4) { rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 };
 
 pub const StepResult = enum { running, returned, exited };
-pub const StepError = error{ OutOfBounds, UnknownOpcode, UnknownSyscall, WriteFailed };
+pub const StepError = error{ OutOfBounds, UnknownOpcode, UnknownSyscall, WriteFailed, StepLimit };
 
 const Rex = struct {
     w: bool = false, // width
@@ -209,6 +209,16 @@ pub const Cpu = struct {
             },
             else => return error.UnknownOpcode,
         }
+    }
+
+    pub fn run(self: *Cpu, max_steps: usize) StepError!StepResult {
+        for (0..max_steps) |_| {
+            const r = try self.step();
+            if (r != .running) {
+                return r;
+            }
+        }
+        return error.StepLimit;
     }
 };
 
@@ -467,7 +477,7 @@ test "syscall: write to fd 1" {
 
 test "syscall: write with buffer past end of memory" {
     // 0F 05 with rax = 1, rdi = 1, rsi/rdx such that rsi + rdx > mem.len
-    var buf = [_]u8{ 0x0F, 0x05};
+    var buf = [_]u8{ 0x0F, 0x05 };
     var out_buf: [16]u8 = undefined;
     var w: std.Io.Writer = .fixed(&out_buf);
     var cpu: Cpu = .{ .mem = &buf, .out = &w };
@@ -480,8 +490,8 @@ test "syscall: write with buffer past end of memory" {
 
 test "syscall: write to unsupported fd" {
     // rax = 1, rdi = 3 (valid buffer otherwise)
-    var buf = [_]u8{ 0x0F, 0x05};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{ 0x0F, 0x05 };
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 1;
     cpu.reg(.rdi).* = 3;
     try std.testing.expectError(error.UnknownSyscall, cpu.step());
@@ -491,8 +501,8 @@ test "syscall: exit" {
     // 0F 05 with rax = 60, rdi = 7
     // expect step() == .exited and cpu.exit_code == 7
     // also check rax is still 60 (exit does not return a value)
-    var buf = [_]u8{ 0x0F, 0x05};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{ 0x0F, 0x05 };
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 60;
     cpu.reg(.rdi).* = 7;
     try std.testing.expectEqual(.exited, cpu.step());
@@ -502,8 +512,8 @@ test "syscall: exit" {
 
 test "syscall: exit status keeps low 8 bits" {
     // rax = 60, rdi = 0x1_07  -> exit_code == 7
-    var buf = [_]u8{ 0x0F, 0x05};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{ 0x0F, 0x05 };
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 60;
     cpu.reg(.rdi).* = 0x1_07;
     try std.testing.expectEqual(.exited, cpu.step());
@@ -512,31 +522,43 @@ test "syscall: exit status keeps low 8 bits" {
 }
 
 test "syscall: unknown number" {
-    var buf = [_]u8{ 0x0F, 0x05};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{ 0x0F, 0x05 };
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 999;
     try std.testing.expectError(error.UnknownSyscall, cpu.step());
 }
 
 test "syscall: truncated 0F" {
-    var buf = [_]u8{ 0x0F};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{0x0F};
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 1;
     try std.testing.expectError(error.OutOfBounds, cpu.step());
 }
 
 test "syscall: 0F followed by an unknown byte" {
     // mem = { 0x0F, 0x00 } -> expectError(error.UnknownOpcode, cpu.step())
-    var buf = [_]u8{ 0x0F, 0x00};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{ 0x0F, 0x00 };
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 1;
     try std.testing.expectError(error.UnknownOpcode, cpu.step());
 }
 
 test "syscall: REX prefix unsupported" {
     // mem = { 0x48, 0x0F, 0x05 } -> expectError(error.UnknownOpcode, cpu.step())
-    var buf = [_]u8{ 0x48, 0x0F, 0x05};
-    var cpu: Cpu = .{ .mem = &buf};
+    var buf = [_]u8{ 0x48, 0x0F, 0x05 };
+    var cpu: Cpu = .{ .mem = &buf };
     cpu.reg(.rax).* = 1;
     try std.testing.expectError(error.UnknownOpcode, cpu.step());
+}
+
+test "run: step limit" {
+    var buf = [_]u8{ 0xEB, 0xFE };
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectError(error.StepLimit, cpu.run(5));
+}
+
+test "run: return" {
+    var buf = [_]u8{0xC3};
+    var cpu: Cpu = .{ .mem = &buf };
+    try std.testing.expectEqual(.returned, cpu.run(5));
 }
